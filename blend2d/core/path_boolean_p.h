@@ -22,7 +22,8 @@ static constexpr double kMaxFoldError = 0.1;
 
 //! Appends all curves of a path to `dst`, open figures are closed by a line.
 //!
-//! Conics are approximated by quads within `simplify_tolerance`.
+//! Conics with a very small or large weight are split into several ones. Parts of them that are straight within
+//! `simplify_tolerance` are added as quads.
 //!
 //! Curves that turn back on a straight line, up to `fold_tolerance`, are replaced by lines. The parts of such a curve
 //! cover each other, and flattening would split each of them at other points, which then round to different pixels and

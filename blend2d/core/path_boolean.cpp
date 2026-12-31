@@ -15,13 +15,17 @@ namespace bl::PathBoolean {
 
 using Geometry::SnapRound::Curve;
 using Geometry::SnapRound::CurveType;
+using Geometry::SnapRound::last_vertex_index;
 
 // bl::PathBoolean - Reading
 // =========================
 
-//! Conics with a larger weight are halved before they are approximated by quads of equal steps, as those would miss the
-//! sharp bend of a heavy conic.
-static constexpr double kMaxConicWeight = 2.0;
+//! Conics with a weight outside of this range are halved, which are still conics. Otherwise the curve is almost only at
+//! its ends, or at the bend in the middle, for most of the time, so times would not be precise enough.
+//!
+//! An arc of a circle has a weight of 1/8 if its angle is about 166 degrees.
+static constexpr double kMinConicWeight = 0.125;
+static constexpr double kMaxConicWeight = 8.0;
 
 //! Returns whether a conic is so close to the line between its ends that its weight doesn't matter.
 static BL_INLINE bool is_conic_flat(Geometry::ConicRef conic, double max_distance) noexcept {
@@ -136,13 +140,15 @@ public:
 
   //! Adds a curve from the last vertex, `vertices` are the ones after it.
   [[nodiscard]]
-  BL_INLINE BLResult add_curve(CurveType type, const BLPoint* vertices) noexcept {
+  BL_INLINE BLResult add_curve(CurveType type, const BLPoint* vertices, double weight = 1.0) noexcept {
     Curve curve {};
     curve.type = type;
     curve.figure_index = _figure_index;
     curve.vtx[0] = _last;
 
-    for (size_t i = 0; i < size_t(type); i++) {
+    curve.weight = weight;
+
+    for (size_t i = 0; i < last_vertex_index(type); i++) {
       curve.vtx[i + 1] = vertices[i];
     }
 
@@ -150,27 +156,25 @@ public:
     return _dst.append(_allocator, curve);
   }
 
-  //! Adds quads that replace a conic, which starts at the last vertex.
+  //! Adds a conic that starts at the last vertex, in parts if its weight is very small or large.
   [[nodiscard]]
-  BLResult add_conic_quads(Geometry::ConicRef conic) noexcept {
+  BLResult add_conic_parts(Geometry::ConicRef conic) noexcept {
+    if (conic.w >= kMinConicWeight && conic.w <= kMaxConicWeight) {
+      return add_curve(CurveType::kConic, conic.vtx + 1, conic.w);
+    }
+
     if (is_conic_flat(conic, _simplify_tolerance)) {
       return add_curve(CurveType::kQuad, conic.vtx + 1);
     }
 
     // The weight of both halves is `sqrt((1 + w) / 2)`, so even the largest one is small enough after 10 times. This also
     // can't overflow, unlike splitting a conic with a huge weight somewhere else.
-    if (conic.w > kMaxConicWeight) {
-      Geometry::Conic<BLPoint> a;
-      Geometry::Conic<BLPoint> b;
-      Geometry::conic_split(conic, Geometry::conic_out(a), Geometry::conic_out(b));
+    Geometry::Conic<BLPoint> a;
+    Geometry::Conic<BLPoint> b;
+    Geometry::conic_split(conic, Geometry::conic_out(a), Geometry::conic_out(b));
 
-      BL_PROPAGATE(add_conic_quads(Geometry::conic_ref(a)));
-      return add_conic_quads(Geometry::conic_ref(b));
-    }
-
-    return Geometry::approximate_conic_with_quads(conic, _simplify_tolerance, [&](Geometry::QuadRef quad) noexcept -> BLResult {
-      return add_curve(CurveType::kQuad, quad.vtx + 1);
-    });
+    BL_PROPAGATE(add_conic_parts(Geometry::conic_ref(a)));
+    return add_conic_parts(Geometry::conic_ref(b));
   }
 
   [[nodiscard]]
@@ -180,9 +184,9 @@ public:
       return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
     }
 
-    // The last quad ends exactly where the conic does, so there is no gap before the next curve.
+    // The last part ends exactly where the conic does, so there is no gap before the next curve.
     Geometry::Conic<BLPoint> conic(_last, vertices[0], vertices[1], weight);
-    return add_conic_quads(Geometry::conic_ref(conic));
+    return add_conic_parts(Geometry::conic_ref(conic));
   }
 
   //! Only areas are operated on, so figures are always closed. The comparison is exact, as a gap of any size could
@@ -233,10 +237,10 @@ static BL_INLINE bool quadratic_roots(double a, double half_b, double c, double&
   return true;
 }
 
-//! Finds the turns of a quad or cubic that is on a straight line, others have none.
+//! Finds the turns of a quad, cubic, or conic that is on a straight line, others have none.
 static CurveTurns find_turns(const Curve& curve, double tolerance) noexcept {
   CurveTurns turns;
-  size_t last = size_t(curve.type);
+  size_t last = last_vertex_index(curve.type);
 
   // The line goes from the start of the curve to the vertex that is the furthest from it.
   BLPoint line {};
@@ -264,6 +268,11 @@ static CurveTurns find_turns(const Curve& curve, double tolerance) noexcept {
     if (a != 0.0) {
       add_turn(-Geometry::dot(dc.b, line) / a);
     }
+  }
+  else if (curve.type == CurveType::kConic) {
+    double v1 = Geometry::dot(curve.vtx[1] - curve.vtx[0], line);
+    double v2 = Geometry::dot(curve.vtx[2] - curve.vtx[1], line);
+    add_turn(Geometry::SnapRound::conic_extremum_time(v1, v2, curve.weight));
   }
   else {
     Geometry::CubicDerivativeCoefficients dc = Geometry::cubic_derivative_coefficients(Geometry::cubic_ref(curve.vtx));
@@ -304,9 +313,10 @@ static BLResult replace_folded_curves(ArenaAllocator* allocator, ArenaVector<Cur
 
     for (size_t k = 0; k < turns.size(); k++) {
       line.vtx[0] = line.vtx[1];
-      line.vtx[1] = curve.type == CurveType::kQuad
-        ? Geometry::quad_evaluate_precise(Geometry::quad_ref(curve.vtx), turns[k])
-        : Geometry::cubic_evaluate_precise(Geometry::cubic_ref(curve.vtx), turns[k]);
+      line.vtx[1] =
+        curve.type == CurveType::kQuad ? Geometry::quad_evaluate_precise(Geometry::quad_ref(curve.vtx), turns[k]) :
+        curve.type == CurveType::kConic ? Geometry::SnapRound::conic_evaluate(curve.vtx, curve.weight, turns[k]) :
+                                          Geometry::cubic_evaluate_precise(Geometry::cubic_ref(curve.vtx), turns[k]);
       BL_PROPAGATE(curves.append(allocator, line));
     }
 
@@ -638,7 +648,7 @@ static BLResult sweep(ArenaAllocator* allocator, RefGraph& dst, const ArenaVecto
 static BLBox vertex_bounding_box(const ArenaVector<Curve>& curves) noexcept {
   BLBox box(Math::inf<double>(), Math::inf<double>(), -Math::inf<double>(), -Math::inf<double>());
   for (const Curve& curve : curves) {
-    for (size_t i = 0; i <= size_t(curve.type); i++) {
+    for (size_t i = 0; i <= last_vertex_index(curve.type); i++) {
       Geometry::bound(box, curve.vtx[i]);
     }
   }

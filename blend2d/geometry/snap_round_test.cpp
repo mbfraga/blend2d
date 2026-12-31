@@ -664,6 +664,10 @@ TEST_CASE(geometry_snap_round_twins) {
   }
 }
 
+static Curve make_cubic(const Cubic<BLPoint>& cubic) noexcept {
+  return Curve{CurveType::kCubic, 0, {cubic[0], cubic[1], cubic[2], cubic[3]}, 1.0};
+}
+
 // Finds which of `points` are on a cubic.
 static void find_vertices_on(ArenaAllocator& allocator, ArenaVector<VertexIndex::Split>& dst, const Cubic<BLPoint>& cubic, std::initializer_list<BLPoint> points, double max_distance) noexcept {
   ArenaVector<Curve> curves;
@@ -676,7 +680,7 @@ static void find_vertices_on(ArenaAllocator& allocator, ArenaVector<VertexIndex:
 
   bool is_start_shared;
   bool is_end_shared;
-  EXPECT_EQ(vertices.find_on(&allocator, dst, cubic_ref(cubic), max_distance, max_distance, is_start_shared, is_end_shared), BL_SUCCESS);
+  EXPECT_EQ(vertices.find_on(&allocator, dst, make_cubic(cubic), max_distance, max_distance, is_start_shared, is_end_shared), BL_SUCCESS);
 }
 
 TEST_CASE(geometry_snap_round_vertex_index) {
@@ -730,7 +734,7 @@ TEST_CASE(geometry_snap_round_vertex_index) {
       for (uint32_t i = 0; i < 1200; i++) {
         bool is_start_shared;
         bool is_end_shared;
-        EXPECT_EQ(vertices.find_on(&allocator, splits, cubic_ref(arch), kMaxDistance, kMaxDistance, is_start_shared, is_end_shared), BL_SUCCESS);
+        EXPECT_EQ(vertices.find_on(&allocator, splits, make_cubic(arch), kMaxDistance, kMaxDistance, is_start_shared, is_end_shared), BL_SUCCESS);
         EXPECT_EQ(splits.size(), 1u);
         EXPECT_LT(bl_abs(splits[0].t - 0.3), 1e-6);
         EXPECT_EQ(splits[0].vertex, p);
@@ -800,6 +804,130 @@ TEST_CASE(geometry_snap_round_vertex_index) {
       }
       EXPECT_EQ(count, 1u);
     }
+  }
+}
+
+TEST_CASE(geometry_snap_round_conics) {
+  const BLPoint vtx[3] = { BLPoint(3, 5), BLPoint(80, 120), BLPoint(130, -20) };
+  const double weights[] = { 0.125, 0.5, 0.70710678118654752, 1.0, 2.5, 8.0 };
+
+  for (double w : weights) {
+    TEST_LOG("Parts of a conic are on it, and times are converted correctly");
+    const TimeRange ranges[] = { {0.0, 1.0}, {0.0, 0.3}, {0.2, 0.9}, {0.55, 1.0}, {0.4, 0.4001} };
+    for (const TimeRange& range : ranges) {
+      Conic<BLPoint> part = conic_split_between(vtx, w, range.t0, range.t1);
+      for (uint32_t i = 0; i <= 16; i++) {
+        double t = i / 16.0;
+        BLPoint expected = conic_evaluate(vtx, w, conic_time_from_part(w, range, t));
+        EXPECT_LE(length(conic_evaluate(part.vtx, part.w, t), expected), 1e-9);
+      }
+    }
+
+    TEST_LOG("Derivatives are zero at the extrema");
+    BLPoint v1 = vtx[1] - vtx[0];
+    BLPoint v2 = vtx[2] - vtx[1];
+    double t = conic_extremum_time(v1.y, v2.y, w);
+    EXPECT_GT(t, 0.0);
+    EXPECT_LT(t, 1.0);
+    EXPECT_LE(bl_abs(conic_derivative(vtx, w, t).y), 1e-9);
+    EXPECT_EQ(conic_extremum_time(v1.x, v2.x, w), 0.0);
+
+    TEST_LOG("Derivatives match the difference between close points");
+    for (uint32_t i = 1; i < 16; i++) {
+      double middle = i / 16.0;
+      constexpr double kStep = 1e-6;
+      BLPoint difference = (conic_evaluate(vtx, w, middle + kStep) - conic_evaluate(vtx, w, middle - kStep)) / (2.0 * kStep);
+      EXPECT_LE(length(difference, conic_derivative(vtx, w, middle)), 1e-4);
+    }
+
+    TEST_LOG("Pieces are on the conic, and their times are where they end");
+    ArenaAllocator allocator(4096);
+    Curve curves[2] = {
+      Curve{CurveType::kConic, 0, {vtx[0], vtx[1], vtx[2]}, w},
+      Curve{CurveType::kLine, 0, {vtx[2], vtx[0]}, 1.0}
+    };
+
+    EdgeStoreOptions options {};
+    options.precision = 100.0;
+    options.simplify_tolerance = 0.005;
+    options.split_quad_tolerance = 100.0;
+    options.flatten_tolerance = 0.5;
+
+    EdgeStore store(&allocator, options);
+    EXPECT_EQ(store.init(Span<const Curve>(curves, 2), Span<const Curve>()), BL_SUCCESS);
+
+    double max_distance = 0.0;
+    double max_shift = 0.0;
+
+    for (uint32_t i = 0; i < uint32_t(store.pieces().size()) && i < 2000; i++) {
+      bool is_split;
+      EXPECT_EQ(store.split_piece(i, is_split), BL_SUCCESS);
+
+      const Piece& piece = store.pieces()[i];
+      CurveRef ref = store.ref_of(piece);
+      if (ref.curve_index != 0) {
+        continue;
+      }
+
+      BLPoint p = piece.p1 / options.precision;
+      double t = closest_time(curves[0], p, ref.range.t1);
+      max_distance = bl_max(max_distance, length(p, conic_evaluate(vtx, w, t)) * options.precision);
+      max_shift = bl_max(max_shift, length(p, conic_evaluate(vtx, w, ref.range.t1)) * options.precision);
+    }
+
+    // The tolerance of the quads is half a pixel. Their times can be off by more than that, but only along the conic.
+    EXPECT_LE(max_distance, 0.5).message("weight=%f distance=%f shift=%f", w, max_distance, max_shift);
+    EXPECT_LE(max_shift, 2.0).message("weight=%f distance=%f shift=%f", w, max_distance, max_shift);
+  }
+}
+
+TEST_CASE(geometry_snap_round_conic_twins) {
+  TEST_LOG("Times are converted between a conic and a part of it, also if that is reversed");
+  const BLPoint vtx[3] = { BLPoint(100, 0), BLPoint(100, 100), BLPoint(0, 100) };
+  double w = Math::sqrt(0.5);
+  Conic<BLPoint> part = conic_split_between(vtx, w, 0.0, 0.3);
+
+  for (uint32_t reversed = 0; reversed < 2; reversed++) {
+    ArenaAllocator allocator(4096);
+    Curve a[2] = {
+      Curve{CurveType::kConic, 0, {vtx[0], vtx[1], vtx[2]}, w},
+      Curve{CurveType::kLine, 0, {vtx[2], vtx[0]}, 1.0}
+    };
+    Curve b[2] = {
+      Curve{CurveType::kConic, 0, {part[reversed ? 2 : 0], part[1], part[reversed ? 0 : 2]}, part.w},
+      Curve{CurveType::kLine, 0, {part[reversed ? 0 : 2], part[reversed ? 2 : 0]}, 1.0}
+    };
+
+    EdgeStoreOptions options {};
+    options.precision = 100.0;
+    options.simplify_tolerance = 0.005;
+    options.split_quad_tolerance = 100.0;
+    options.flatten_tolerance = 0.5;
+
+    EdgeStore store(&allocator, options);
+    EXPECT_EQ(store.init(Span<const Curve>(a, 2), Span<const Curve>(b, 2)), BL_SUCCESS);
+
+    uint32_t twin_count = 0;
+    for (size_t i = 0; i < store.chain_count(); i++) {
+      EXPECT_EQ(store.visit_twins(i, [&](const CurvePart& first, const CurvePart& twin) noexcept -> BLResult {
+        twin_count++;
+        TimeRange range = first.ref.range;
+        CurveRef inner = first.ref;
+        inner.range = TimeRange{lerp(range.t0, range.t1, 0.25), lerp(range.t0, range.t1, 0.6)};
+
+        CurveRef other = twin.ref_to_twin(first, inner);
+        const Curve& first_curve = store.curve_of(inner);
+        const Curve& other_curve = store.curve_of(other);
+        BLPoint start = conic_evaluate(first_curve.vtx, first_curve.weight, inner.range.t0);
+        BLPoint end = conic_evaluate(first_curve.vtx, first_curve.weight, inner.range.t1);
+        BLPoint other_start = conic_evaluate(other_curve.vtx, other_curve.weight, reversed ? other.range.t1 : other.range.t0);
+        BLPoint other_end = conic_evaluate(other_curve.vtx, other_curve.weight, reversed ? other.range.t0 : other.range.t1);
+        EXPECT_LE(length(start, other_start), 1e-9);
+        EXPECT_LE(length(end, other_end), 1e-9);
+        return BL_SUCCESS;
+      }), BL_SUCCESS);
+    }
+    EXPECT_GE(twin_count, 1u);
   }
 }
 

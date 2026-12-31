@@ -54,12 +54,17 @@ static constexpr double kMaxSliverWidth = 4.0;
 //! \name Structs
 //! \{
 
-//! Curve type, the value is the index of the last vertex.
+//! Curve type, see `last_vertex_index()`.
 enum class CurveType : uint32_t {
   kLine = 1,
   kQuad = 2,
-  kCubic = 3
+  kCubic = 3,
+  //! Quad with a weight.
+  kConic = 4 | 2
 };
+
+//! Returns the index of the last vertex of a curve, which is stored in the low bits of its type.
+static BL_INLINE_CONSTEXPR size_t last_vertex_index(CurveType type) noexcept { return size_t(type) & 3u; }
 
 //! Curve of an input path, before it's split.
 struct Curve {
@@ -68,9 +73,11 @@ struct Curve {
   uint32_t figure_index;
   //! Vertices, the ones after the last vertex are not initialized.
   BLPoint vtx[4];
+  //! Weight of the control point, only used by conics. Both ends have a weight of 1.
+  double weight;
 
   BL_INLINE_NODEBUG const BLPoint& first() const noexcept { return vtx[0]; }
-  BL_INLINE_NODEBUG const BLPoint& last() const noexcept { return vtx[size_t(type)]; }
+  BL_INLINE_NODEBUG const BLPoint& last() const noexcept { return vtx[last_vertex_index(type)]; }
 };
 
 struct TimeRange {
@@ -94,13 +101,14 @@ struct CurveRef {
   }
 };
 
-//! Line, or a quad or cubic that is monotonic in x and y, in pixels.
+//! Line, or a quad, cubic, or conic that is monotonic in x and y, in pixels.
 //!
 //! Curves are monotonic up to rounding, so a small margin is necessary when relying on it.
 struct Segment {
   CurveType type;
-  //! Index of the cubic in `EdgeStore`, only valid if this is one. Cubics are large, and most of them are never needed.
-  uint32_t cubic_index;
+  //! Index of the cubic or conic in `EdgeStore`, only valid if this is one. They are large, and most of them are never
+  //! needed.
+  uint32_t monotonic_index;
   //! First vertex, control point of a quad, and last vertex.
   BLPoint vtx[3];
   //! The part of a curve this segment comes from.
@@ -118,6 +126,13 @@ struct MonotonicCubic {
   uint32_t depth;
 };
 
+//! Conic that is monotonic in x and y, in units of the input paths. Its weight is that of the part, not of the input.
+struct MonotonicConic {
+  Conic<BLPoint> curve;
+  //! How often it can be halved at most. Halves that are close enough to a quad are replaced by one before that.
+  uint32_t depth;
+};
+
 //! Part of a chain, see `EdgeStore` - some of its segments, or some of the lines that a quad is flattened into.
 //!
 //! Always goes from `p0` to `p1` without turning back in x or y, so these are also its bounds.
@@ -129,7 +144,7 @@ struct Piece {
   uint32_t first_segment;
   uint32_t end_segment;
 
-  //! Range of lines, if there is only one segment and it's not a cubic.
+  //! Range of lines, if there is only one segment and it's not a cubic or conic.
   uint32_t first_line;
   uint32_t end_line;
   //! Number of lines of the whole segment, or zero if it's not known yet.
@@ -153,7 +168,7 @@ struct Part {
 //! Part of a curve between vertices that are on it, or all of it if there are none. May have twins, which are parts of the
 //! same or the other path that are the same curve, up to rounding.
 //!
-//! Two parts are twins if, as cubics in pixels, and with one of them reversed if they go in opposite directions:
+//! Conics are only twins of other conics. Two parts are twins if, as cubics in pixels, and with one of them reversed if they go in opposite directions:
 //!
 //!   - Their ends round to the same pixels, as there would be a gap otherwise.
 //!   - Each control point is at most `kMaxTwinDistance` away from its counterpart.
@@ -174,6 +189,9 @@ struct CurvePart {
   //! Index of the next twin. These form a ring - the last one leads back to the first, and a part without twins to itself.
   //! The order is arbitrary.
   uint32_t next_twin;
+
+  //! See `conic_time_ratio()`, 1 for anything but conics.
+  double time_ratio;
 
   //! Returns the same part of this one as `other` is of `first`. It's in the direction of the curve, as all edges are.
   CurveRef ref_to_twin(const CurvePart& first, const CurveRef& other) const noexcept;
@@ -239,7 +257,8 @@ static BL_INLINE_CONSTEXPR bool is_inner_time(double t) noexcept {
   return t > kMinTimeStep && t < 1.0 - kMinTimeStep;
 }
 
-//! Converts any curve to a cubic, which has the same times.
+//! Converts any curve to a cubic, which has the same times. Except for conics, where it's only an approximation, and only
+//! times at the ends and in the middle are the same.
 static BL_INLINE void curve_to_cubic(const Curve& curve, BLPoint* out) noexcept {
   out[0] = curve.first();
   out[3] = curve.last();
@@ -257,7 +276,98 @@ static BL_INLINE void curve_to_cubic(const Curve& curve, BLPoint* out) noexcept 
       out[1] = curve.vtx[1];
       out[2] = curve.vtx[2];
       break;
+
+    case CurveType::kConic:
+      conic_to_cubic(curve.vtx[0], curve.vtx[1], curve.vtx[2], curve.weight, out[1], out[2]);
+      break;
   }
+}
+
+//! \name Conics
+//!
+//! Times of a conic always refer to the whole input curve, where both ends have a weight of 1. The weights of a part are
+//! scaled so that this is true for the part as well, and then the times within it don't change linearly with those of the
+//! whole curve. But only the weight and the range of the part are necessary to convert them.
+//!
+//! \{
+
+//! Returns the ratio that converts between times of a part and of the whole curve.
+static BL_INLINE double conic_time_ratio(double weight, const TimeRange& range) noexcept {
+  auto denominator = [weight](double t) noexcept { return 1.0 + 2.0 * (weight - 1.0) * t * (1.0 - t); };
+  return Math::sqrt(denominator(range.t1) / denominator(range.t0));
+}
+
+//! Converts a time within the part `range` of a conic to the time of the whole curve, which has the given weight.
+static BL_INLINE double conic_time_from_part(double weight, const TimeRange& range, double t) noexcept {
+  double part = t / (t + (1.0 - t) * conic_time_ratio(weight, range));
+  return lerp(range.t0, range.t1, part);
+}
+
+static BL_INLINE BLPoint conic_evaluate(const BLPoint* vtx, double weight, double t) noexcept {
+  return eval_conic_precise(vtx, weight, BLPoint(t, t));
+}
+
+static BL_INLINE BLPoint conic_derivative(const BLPoint* vtx, double weight, double t) noexcept {
+  double s = 1.0 - t;
+  BLPoint v1 = vtx[1] - vtx[0];
+  BLPoint v2 = vtx[2] - vtx[1];
+  double denominator = s * s + 2.0 * weight * s * t + t * t;
+  return (v1 * (weight * s * s) + (vtx[2] - vtx[0]) * (s * t) + v2 * (weight * t * t)) * (2.0 / (denominator * denominator));
+}
+
+//! Returns the part of a conic between two times, which must be in order.
+static BL_INLINE Conic<BLPoint> conic_split_between(const BLPoint* vtx, double weight, double t0, double t1) noexcept {
+  double s0 = 1.0 - t0;
+  double s1 = 1.0 - t1;
+
+  auto blossom = [&](double k0, double k1, double k2, double& w) noexcept -> BLPoint {
+    k1 *= weight;
+    w = k0 + k1 + k2;
+    return (vtx[0] * k0 + vtx[1] * k1 + vtx[2] * k2) / w;
+  };
+
+  double w0;
+  double w1;
+  double w2;
+  BLPoint p0 = blossom(s0 * s0, 2.0 * s0 * t0, t0 * t0, w0);
+  BLPoint p1 = blossom(s0 * s1, s0 * t1 + t0 * s1, t0 * t1, w1);
+  BLPoint p2 = blossom(s1 * s1, 2.0 * s1 * t1, t1 * t1, w2);
+  return Conic<BLPoint>(p0, p1, p2, w1 / Math::sqrt(w0 * w2));
+}
+
+//! Returns the time where the derivative of an axis is zero, or 0 if there is none between both ends.
+//!
+//! `v1` is the distance from the start to the control point along the axis, and `v2` is the one from there to the end.
+//! There is at most one extremum as weights are positive, and only if these have opposite signs.
+static BL_INLINE double conic_extremum_time(double v1, double v2, double weight) noexcept {
+  if (!((v1 < 0.0 && v2 > 0.0) || (v1 > 0.0 && v2 < 0.0))) {
+    return 0.0;
+  }
+
+  // Solves `a * r^2 + 2 * b * r - c = 0` for `r = t / (1 - t)`, where both `a` and `c` are positive.
+  double sign = v1 > 0.0 ? 1.0 : -1.0;
+  double a = -sign * weight * v2;
+  double b = -sign * 0.5 * (v1 + v2);
+  double c = sign * weight * v1;
+  double d = Math::sqrt(b * b + a * c);
+  double r = b > 0.0 ? c / (b + d) : (d - b) / a;
+  return r / (1.0 + r);
+}
+
+//! \}
+
+//! Returns the same curve as a cubic, unless it's a conic - these can't be converted.
+static BL_INLINE Curve to_cubic_or_conic(const Curve& curve) noexcept {
+  if (curve.type == CurveType::kConic) {
+    return curve;
+  }
+
+  Curve out;
+  out.type = CurveType::kCubic;
+  out.figure_index = curve.figure_index;
+  out.weight = 1.0;
+  curve_to_cubic(curve, out.vtx);
+  return out;
 }
 
 //! Not the same as `cubic_derivative_at()`, which rounds differently.
@@ -271,6 +381,10 @@ static BL_INLINE BLPoint cubic_derivative(const BLPoint* vtx, double t) noexcept
 //! Returns the time that is the closest to `p`, in the same stretch of a cubic as `t`.
 [[nodiscard]]
 BL_HIDDEN double closest_time(const BLPoint* vtx, const BLPoint& p, double t) noexcept;
+
+//! The same for any curve but a line.
+[[nodiscard]]
+BL_HIDDEN double closest_time(const Curve& curve, const BLPoint& p, double t) noexcept;
 
 //! Rounds a point to the pixel that contains it.
 static BL_INLINE BLPoint round_to_pixel(const BLPoint& p) noexcept {
@@ -401,16 +515,16 @@ public:
   [[nodiscard]]
   BLResult find_candidates(ArenaAllocator* allocator, Span<const BLPoint>& dst, const BLBox& box) noexcept;
 
-  //! Replaces `dst` with the vertices up to `max_distance` away from a cubic, sorted by time. Leaves out those that are at
+  //! Replaces `dst` with the vertices up to `max_distance` away from a cubic or conic, sorted by time. Leaves out those that are at
   //! its ends, or at the previous split.
   //!
-  //! `is_start_shared` tells whether another vertex is up to `max_end_distance` away from the start of the cubic, and
+  //! `is_start_shared` tells whether another vertex is up to `max_end_distance` away from the start of the curve, and
   //! `is_end_shared` the same for its end. That distance can't be less than `max_distance`.
   [[nodiscard]]
   BLResult find_on(
     ArenaAllocator* allocator,
     ArenaVector<Split>& dst,
-    CubicRef cubic,
+    const Curve& curve,
     double max_distance,
     double max_end_distance,
     bool& is_start_shared,
@@ -456,7 +570,7 @@ public:
 struct EdgeStoreOptions {
   //! Pixels per unit.
   double precision;
-  //! Maximum distance between a cubic and the quads that replace it.
+  //! Maximum distance between a cubic or conic and the quads that replace it.
   double simplify_tolerance;
   //! Quads that have a larger bounding box are split first.
   double split_quad_tolerance;
@@ -490,10 +604,12 @@ public:
 
   //! Curves of each path.
   Span<const Curve> _curves[kPathCount] {};
-  //! Lines and monotonic curves of both paths. Halves of cubics are added at the end once they are split.
+  //! Lines and monotonic curves of both paths. Halves of cubics and conics are added at the end once they are split.
   ArenaVector<Segment> _segments;
   //! Cubics that segments refer to.
   ArenaVector<MonotonicCubic> _cubics;
+  //! Conics that segments refer to.
+  ArenaVector<MonotonicConic> _conics;
   //! The first ones are the whole chains.
   ArenaVector<Piece> _pieces;
   //! The piece with the same index is the whole chain.
@@ -635,11 +751,15 @@ public:
   BLResult _add_curves(uint32_t path_index, const CurveSplits& splits, TwinFinder& twins) noexcept;
 
   [[nodiscard]]
-  BLResult _add_segment(CurveType type, const BLPoint& p0, const BLPoint& control, const BLPoint& p1, const CurveRef& ref, uint32_t cubic_index = kInvalidIndex) noexcept;
+  BLResult _add_segment(CurveType type, const BLPoint& p0, const BLPoint& control, const BLPoint& p1, const CurveRef& ref, uint32_t monotonic_index = kInvalidIndex) noexcept;
 
   //! Adds a cubic, `p0` and `p1` are its ends in pixels.
   [[nodiscard]]
   BLResult _add_cubic(const MonotonicCubic& cubic, const BLPoint& p0, const BLPoint& p1, const CurveRef& ref) noexcept;
+
+  //! Adds a conic, or the quad that replaces it if that is close enough. `p0` and `p1` are its ends in pixels.
+  [[nodiscard]]
+  BLResult _add_conic(const MonotonicConic& conic, const BLPoint& p0, const BLPoint& p1, const CurveRef& ref) noexcept;
 
   //! Finds all chains, and creates a piece for each of them.
   [[nodiscard]]
@@ -652,6 +772,10 @@ public:
   //! close enough.
   [[nodiscard]]
   BLResult _halve_cubic(Piece& piece) noexcept;
+
+  //! The same for a piece that is a single conic.
+  [[nodiscard]]
+  BLResult _halve_conic(Piece& piece) noexcept;
 
   //! Creates the parts of all chains - one for each piece that was not split further.
   [[nodiscard]]
